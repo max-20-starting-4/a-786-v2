@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Usage: a-786-menu [root|apps|style|themes|wallpapers|community|capture|toggle|setup|system|keys]
+set -uo pipefail
+APP="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+BIN="$APP/bin"
+T="$BIN/a-786-theme"
+R="$HOME/.config/rofi"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/a-786"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/a-786"
+
+# pick <prompt> <entry>...   Escape returns non-zero, which steps back one level.
+pick() {
+    local prompt=$1; shift
+    printf '%s\n' "$@" | rofi -dmenu -i -no-custom -p "$prompt" -theme "$R/menu.rasi"
+}
+term() { alacritty --class a-786-float -e "$@"; }
+hold() { term bash -c '"$@"; echo; read -rp "Press Enter to close"' _ "$@"; }
+toggle_bar() { polybar-msg cmd toggle >/dev/null 2>&1; }
+
+root() {
+    while :; do
+        c=$(pick Menu "󰀻  Apps" "󰏘  Style" "󰄀  Capture" "󰔡  Toggle" "󰒓  Setup" "󰌌  Keybindings" "󰐥  System") || exit 0
+        case $c in
+            *Apps) apps; exit ;;
+            *Style) style ;;
+            *Capture) capture ;;
+            *Toggle) toggle ;;
+            *Setup) setup ;;
+            *Keybindings) "$BIN/a-786-keys"; exit ;;
+            *System) system ;;
+        esac
+    done
+}
+apps() { rofi -show drun -theme "$R/launcher.rasi"; }
+
+style() {
+    c=$(pick Style "󰸌  Theme" "󰸉  Wallpaper" "󰚰  Community themes" "󰖟  Install from address" "󰚰  Get all wallpapers" "󰆴  Remove theme") || return 0
+    case $c in
+        *Theme) themes ;;
+        *"Get all wallpapers") hold "$T" fetch-wallpapers ;;
+        *Wallpaper) wallpapers ;;
+        *"Community themes") community ;;
+        *"from address")
+            url=$(rofi -dmenu -p "https address" -theme "$R/input.rasi" </dev/null) || return 0
+            [[ -n $url ]] && hold "$T" install "$url" ;;
+        *"Remove theme")
+            dir="${XDG_DATA_HOME:-$HOME/.local/share}/a-786/themes"
+            list=$(ls -1 "$dir" 2>/dev/null || true)
+            if [[ -z $list ]]; then
+                notify-send "Remove theme" "No community themes are installed."
+                return 0
+            fi
+            name=$(printf '%s\n' "$list" | rofi -dmenu -i -no-custom -p Remove -theme "$R/menu.rasi") || return 0
+            [[ -n $name && $(pick "Remove $name?" No Yes) == Yes ]] && "$T" remove "$name" ;;
+    esac
+    exit 0
+}
+
+# Small picture per theme: its wallpaper if we have it, plus its main colours.
+thumb() {
+    python3 - "$T" "$1" "$CACHE/thumbs" <<'PY'
+import importlib.machinery, importlib.util, subprocess, sys
+from pathlib import Path
+loader = importlib.machinery.SourceFileLoader("t", sys.argv[1])
+t = importlib.util.module_from_spec(importlib.util.spec_from_loader("t", loader)); loader.exec_module(t)
+out = Path(sys.argv[3]); out.mkdir(parents=True, exist_ok=True)
+for name, folder in t.themes().items():
+    if sys.argv[2] not in ("", name): continue
+    try:
+        c, walls = t.palette(folder), t.wallpapers(name)
+        key = f"{walls[0] if walls else ''}|{c['background']}|{c['accent']}"
+        png, tag = out / f"{name}.png", out / f"{name}.key"
+        if not (png.exists() and tag.exists() and tag.read_text() == key):
+            base = [str(walls[0]) + "[0]", "-resize", "320x180^", "-gravity", "center", "-extent", "320x180"] \
+                if walls else ["-size", "320x180", "xc:" + c["background"]]
+            draw = []
+            for i, col in enumerate(("background", "foreground", "accent", "red", "green", "yellow", "magenta", "cyan")):
+                draw += ["-fill", c[col], "-draw", f"rectangle {i*40},146 {i*40+40},180"]
+            subprocess.run(["magick", *base, *draw, str(png)], check=True, capture_output=True)
+            tag.write_text(key)
+        print(f"{name}\t{png}")
+    except Exception as e:
+        print(f"{name}: {e}", file=sys.stderr)
+PY
+}
+
+themes() {
+    if [[ -x $BIN/a-786-carousel ]] && python3 -c "import gi, cairo, PIL" &>/dev/null; then
+        "$BIN/a-786-carousel" themes
+        return 0
+    fi
+    local active name png list=()
+    active=$("$T" current)
+    i=0; row=0
+    while IFS=$'\t' read -r name png; do
+        [[ $name == "$active" ]] && row=$i
+        list+=("$name" "$png"); i=$((i+1))
+    done < <(thumb "")
+    name=$(for ((n=0; n<${#list[@]}; n+=2)); do printf '%s\0icon\x1f%s\n' "${list[n]}" "${list[n+1]}"; done |
+        rofi -dmenu -i -no-custom -show-icons -p Theme -selected-row "$row" -theme "$R/grid.rasi") || return 0
+    "$T" set "$name"
+}
+
+wallpapers() {
+    if [[ -x $BIN/a-786-carousel ]] && python3 -c "import gi, cairo, PIL" &>/dev/null; then
+        "$BIN/a-786-carousel" wallpapers
+        return 0
+    fi
+    mapfile -t files < <("$T" wallpapers)
+    if ((${#files[@]} == 0)); then
+        notify-send "No wallpapers" "Add pictures to ~/.config/a-786/backgrounds/$("$T" current)"
+        return 0
+    fi
+    i=$(for f in "${files[@]}"; do printf '%s\0icon\x1f%s\n' "$(basename "$f")" "$f"; done |
+        rofi -dmenu -i -no-custom -show-icons -format i -p Wallpaper -theme "$R/grid.rasi") || return 0
+    "$T" wallpaper "${files[i]}"
+}
+
+community() {
+    local list line
+    notify-send -t 1500 "Community themes" "Loading the list"
+    list=$("$T" catalog) || { notify-send "Community themes" "Could not load the list. Check the network."; return 0; }
+    line=$(awk -F'\t' '{printf "%s  ·  %s  ·  %s\t%s\n", $2, $3, $4, $1}' <<<"$list" |
+        rofi -dmenu -i -no-custom -p "Install theme" -display-columns 1 -display-column-separator '\t' -theme "$R/launcher.rasi") || return 0
+    hold "$T" install "${line##*$'\t'}"
+}
+
+capture() {
+    c=$(pick Capture "󰩭  Region" "󰹑  Whole screen" "󰖯  Active window") || return 0
+    case $c in
+        *Region) "$BIN/a-786-shot" region ;;
+        *screen) sleep 0.3; "$BIN/a-786-shot" screen ;;
+        *window) sleep 0.3; "$BIN/a-786-shot" window ;;
+    esac
+    exit 0
+}
+
+toggle() {
+    c=$(pick Toggle "󰍜  Top bar" "󰕰  Window gaps" "󰂛  Do not disturb" "󰌾  Lock when idle" "󰖔  Night light") || return 0
+    case $c in
+        *"Top bar") toggle_bar ;;
+        *gaps) i3-msg 'gaps inner all toggle 10' >/dev/null ;;
+        *disturb) dunstctl set-paused toggle
+            [[ $(dunstctl is-paused) == false ]] && notify-send "Notifications on" ;;
+        *idle)
+            if xset q | grep -q 'timeout:  0'; then xset s 300 30; notify-send "Lock when idle: on"
+            else xset s off; notify-send "Lock when idle: off"; fi ;;
+        *light)
+            if [[ -f $STATE/nightlight ]]; then redshift -x >/dev/null; rm "$STATE/nightlight"
+            else redshift -P -O 4000 >/dev/null && touch "$STATE/nightlight"; fi ;;
+    esac
+    exit 0
+}
+
+setup() {
+    c=$(pick Setup "󰖩  Wi-Fi and network" "󰂯  Bluetooth" "󰕾  Audio" "󰍹  Displays" "󰌌  Edit shortcuts" "󰓅  Activity") || return 0
+    case $c in
+        *network) "$BIN/a-786-panel" wifi & ;;
+        *Bluetooth) "$BIN/a-786-panel" bluetooth & ;;
+        *Audio) "$BIN/a-786-panel" audio & ;;
+        *Displays) "$BIN/a-786-panel" display & ;;
+        *shortcuts) term "${EDITOR:-nano}" "$HOME/.config/i3/user.conf" ;;
+        *Activity) alacritty -e btop & ;;
+    esac
+    exit 0
+}
+
+system() {
+    c=$(pick System "󰌾  Lock" "󰤄  Suspend" "󰍃  Log out" "󰜉  Restart" "󰐥  Shut down") || return 0
+    case $c in
+        *Lock) "$BIN/a-786-lock" ;;
+        *Suspend) systemctl suspend ;;
+        *"Log out") i3-msg exit ;;
+        *Restart) systemctl reboot ;;
+        *"Shut down") systemctl poweroff ;;
+    esac
+    exit 0
+}
+
+case ${1:-root} in
+    root|apps|style|themes|wallpapers|community|capture|toggle|setup|system) "${1:-root}" ;;
+    keys) "$BIN/a-786-keys" ;;
+    *) echo "Unknown menu: $1" >&2; exit 1 ;;
+esac

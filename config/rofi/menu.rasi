@@ -1,0 +1,14 @@
+@import "~/.local/state/a-786/current/rofi-colors.rasi"
+* { font: "JetBrainsMono Nerd Font 11"; background-color: transparent; text-color: @fg; }
+window { background-color: @bg; border: 2px; border-color: @accent; padding: 16px; }
+mainbox { spacing: 12px; children: [ inputbar, listview ]; }
+inputbar { background-color: @surface; padding: 9px 14px; spacing: 10px; children: [ prompt, entry ]; }
+prompt { text-color: @accent; }
+entry { placeholder: "Search..."; placeholder-color: @muted; }
+element { padding: 8px 12px; spacing: 12px; }
+element normal.normal, element alternate.normal { background-color: transparent; text-color: @fg; }
+element selected.normal { background-color: @accent; text-color: @on-accent; }
+element-text { text-color: inherit; vertical-align: 0.5; }
+element-icon { size: 24px; }
+window { width: 360px; }
+listview { lines: 8; fixed-height: false; scrollbar: false; spacing: 2px; }

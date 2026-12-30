@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# a-786-lock            lock now
+# a-786-lock --prepare  build the blurred lock picture for the current screens
+cur="${XDG_STATE_HOME:-$HOME/.local/state}/a-786/current"
+img="$cur/lock.png"
+
+geometry() { xrandr --query | grep -oE '[0-9]+x[0-9]+\+[0-9]+\+[0-9]+'; }
+
+prepare() {
+    [[ -e $cur/wallpaper ]] || return 0
+    local total args=() g size
+    total=$(xrandr --query | sed -n 's/.*current \([0-9]*\) x \([0-9]*\),.*/\1x\2/p')
+    [[ -n $total ]] || return 0
+    args=(-size "$total" xc:black)
+    for g in $(geometry); do
+        size=${g%%+*}
+        args+=('(' "$(readlink -f "$cur/wallpaper")[0]" -resize "$size^" -gravity center -extent "$size" ')'
+               -gravity northwest -geometry "+${g#*+}" -composite)
+    done
+    magick "${args[@]}" -scale 25% -blur 0x3 -scale 400% -fill black -colorize 30% -extent "$total" "$img.tmp.png" 2>/dev/null &&
+        mv "$img.tmp.png" "$img"
+}
+
+if [[ ${1:-} == --prepare ]]; then prepare; exit; fi
+pgrep -u "$UID" -x i3lock >/dev/null && exit 0
+if [[ -f $img ]]; then exec i3lock -n -e -f -i "$img"; fi
+exec i3lock -n -e -f -c 101014

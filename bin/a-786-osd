@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Usage: a-786-osd vol-up|vol-down|vol-mute|mic-mute|bright-up|bright-down
+show() { dunstify -a a-786-osd -u low -r 9993 -h "int:value:$2" "$1" "$2%"; }
+note() { dunstify -a a-786-osd -u low -r 9993 "$1"; }
+case ${1:-} in
+    vol-up)   pamixer -u; pamixer -i 5; show Volume "$(pamixer --get-volume)" ;;
+    vol-down) pamixer -d 5; show Volume "$(pamixer --get-volume)" ;;
+    vol-mute) pamixer -t
+        if [[ $(pamixer --get-mute) == true ]]; then note "Audio muted"; else show Volume "$(pamixer --get-volume)"; fi ;;
+    mic-mute) pamixer --default-source -t
+        if [[ $(pamixer --default-source --get-mute) == true ]]; then note "Microphone muted"; else note "Microphone on"; fi ;;
+    bright-up|bright-down)
+        step=5%+; [[ $1 == bright-down ]] && step=5%-
+        brightnessctl -n 1 set "$step" >/dev/null || exit 0
+        show Brightness "$(brightnessctl -m | cut -d, -f4 | tr -d %)" ;;
+esac

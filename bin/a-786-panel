@@ -1,0 +1,1112 @@
+#!/usr/bin/env python3
+"""Rich theme-matched dropdown popup panels anchored under the top bar.
+
+Usage:
+    a-786-panel wifi|bluetooth|battery|audio|display|calendar
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import a786_ui
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+
+
+def cmd_out(args, timeout=6):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, "", ""
+
+
+def fmt_bytes(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+    return f"{n:.1f} PB"
+
+
+def fmt_rate(bps):
+    for unit in ("B/s", "KB/s", "MB/s", "GB/s"):
+        if bps < 1024:
+            return f"{bps:.1f} {unit}" if unit != "B/s" else f"{int(bps)} B/s"
+        bps /= 1024.0
+    return f"{bps:.1f} TB/s"
+
+
+def read_net_bytes(iface):
+    try:
+        for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+            name, rest = line.split(":", 1)
+            if name.strip() == iface:
+                cols = rest.split()
+                return int(cols[0]), int(cols[8])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0, 0
+
+
+def sep():
+    box = Gtk.Box()
+    box.get_style_context().add_class("a786-sep")
+    return box
+
+
+def section_label(text):
+    lbl = Gtk.Label(label=text.upper())
+    lbl.set_xalign(0)
+    lbl.get_style_context().add_class("a786-section")
+    return lbl
+
+
+def icon_btn(glyph, tooltip, callback):
+    btn = Gtk.Button(label=glyph)
+    btn.set_tooltip_text(tooltip)
+    btn.get_style_context().add_class("a786-icon-btn")
+    btn.connect("clicked", lambda *_: callback())
+    return btn
+
+
+class PopupPanel(Gtk.Window):
+    def __init__(self, name, width=390, anchor="right", palette=None):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.panel_name = name
+        self.popup_width = width
+        self.anchor = anchor
+        self.palette = palette or a786_ui.load_palette()
+        self.allow_focus_close = True
+        self._timers = []
+
+        self.set_wmclass("a-786-popup", "a-786-popup")
+        self.set_title("a-786-popup")
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.set_resizable(False)
+        self.set_default_size(width, -1)
+        self.set_size_request(width, -1)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual and screen.is_composited():
+            self.set_visual(visual)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(a786_ui.build_gtk_css(self.palette).encode())
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self.get_style_context().add_class("a786-popup")
+
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.root.get_style_context().add_class("a786-root")
+        self.add(self.root)
+
+        self.connect("key-press-event", self._on_key)
+        self.connect("focus-out-event", self._on_focus_out)
+        self.connect("destroy", self._on_destroy)
+        self.connect("realize", lambda *_: a786_ui.position_under_bar(self, anchor, width))
+
+    def every(self, ms, fn):
+        tid = GLib.timeout_add(ms, fn)
+        self._timers.append(tid)
+        return tid
+
+    def _on_key(self, _w, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+    def _on_focus_out(self, _w, _event):
+        if not self.allow_focus_close:
+            return False
+        # Small delay so internal clicks/switches don't kill the popup
+        GLib.timeout_add(120, self._check_close)
+        return False
+
+    def _check_close(self):
+        if self.allow_focus_close and not self.is_active():
+            self.destroy()
+        return False
+
+    def _on_destroy(self, *_):
+        for tid in self._timers:
+            GLib.source_remove(tid)
+        self._timers.clear()
+        Gtk.main_quit()
+
+
+# ------------------------------------------------------------------ Wi-Fi Panel
+class WifiPanel(PopupPanel):
+    def __init__(self):
+        super().__init__("wifi", width=400, anchor="right")
+        self.iface = self._wifi_iface()
+        self.active_con = ""
+        self.active_ssid = ""
+        self.last_rx, self.last_tx, self.last_t = 0, 0, 0.0
+        self._ignore_switch = False
+        self._build()
+        self._refresh_all()
+        self.every(2500, self._tick_stats)
+
+    def _wifi_iface(self):
+        rc, out, _ = cmd_out(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"])
+        if rc == 0:
+            for line in out.splitlines():
+                parts = line.split(":")
+                if len(parts) >= 2 and parts[1] == "wifi":
+                    return parts[0]
+        return ""
+
+    def _build(self):
+        # Header: icon + SSID/status + QR + refresh + switch
+        hdr = Gtk.Box(spacing=10)
+        self.icon_lbl = Gtk.Label(label="󰖩")
+        self.icon_lbl.get_style_context().add_class("a786-accent")
+        self.icon_lbl.set_markup('<span size="x-large">󰖩</span>')
+        hdr.pack_start(self.icon_lbl, False, False, 0)
+
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        self.ssid_lbl = Gtk.Label(label="Network")
+        self.ssid_lbl.set_xalign(0)
+        self.ssid_lbl.get_style_context().add_class("a786-title")
+        self.sub_lbl = Gtk.Label(label="Checking...")
+        self.sub_lbl.set_xalign(0)
+        self.sub_lbl.get_style_context().add_class("a786-subtitle")
+        tbox.pack_start(self.ssid_lbl, False, False, 0)
+        tbox.pack_start(self.sub_lbl, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        hdr.pack_start(icon_btn("󰐲", "Show Wi-Fi QR Code", self._show_qr), False, False, 0)
+        hdr.pack_start(icon_btn("󰑐", "Scan networks", self._rescan), False, False, 0)
+        self.switch = Gtk.Switch()
+        self.switch.set_valign(Gtk.Align.CENTER)
+        self.switch.connect("notify::active", self._on_toggle)
+        hdr.pack_start(self.switch, False, False, 0)
+        self.root.pack_start(hdr, False, False, 0)
+
+        self.root.pack_start(sep(), False, False, 0)
+
+        # Stats grid (2 columns x 4 rows matching screenshot)
+        grid = Gtk.Grid(column_spacing=18, row_spacing=4)
+        self.stat_labels = {}
+        pairs = [
+            ("ping", "Ping", "loss", "Packet Loss"),
+            ("rx_rate", "Receiving", "tx_rate", "Sending"),
+            ("rx_tot", "Downloaded", "tx_tot", "Uploaded"),
+            ("ip", "IP Address", "gw", "Gateway"),
+        ]
+        for r, (k1, l1, k2, l2) in enumerate(pairs):
+            for c, (k, l) in enumerate(((k1, l1), (k2, l2))):
+                lk = Gtk.Label(label=l)
+                lk.set_xalign(0)
+                lk.get_style_context().add_class("a786-stat-label")
+                lv = Gtk.Label(label="—")
+                lv.set_xalign(1)
+                lv.get_style_context().add_class("a786-stat-value")
+                grid.attach(lk, c * 2, r, 1, 1)
+                grid.attach(lv, c * 2 + 1, r, 1, 1)
+                lv.set_hexpand(True)
+                self.stat_labels[k] = lv
+        self.root.pack_start(grid, False, False, 0)
+
+        self.root.pack_start(sep(), False, False, 0)
+
+        # Band row
+        band_box = Gtk.Box(spacing=8)
+        band_t = Gtk.Label(label="WI-FI BAND:")
+        band_t.get_style_context().add_class("a786-stat-label")
+        self.band_lbl = Gtk.Label(label="—")
+        self.band_lbl.get_style_context().add_class("a786-stat-value")
+        band_box.pack_start(band_t, False, False, 0)
+        self.band_lbl.set_margin_start(4)
+        band_box.pack_start(self.band_lbl, False, False, 0)
+        self.auto_band = Gtk.Switch()
+        self.auto_band.set_valign(Gtk.Align.CENTER)
+        self.auto_band.set_active(True)
+        self.auto_band.connect("notify::active", self._on_auto_band)
+        band_box.pack_end(self.auto_band, False, False, 0)
+        auto_t = Gtk.Label(label="AUTOMATIC")
+        auto_t.get_style_context().add_class("a786-stat-label")
+        band_box.pack_end(auto_t, False, False, 0)
+        self.root.pack_start(band_box, False, False, 0)
+
+        # DNS Provider buttons
+        self.root.pack_start(section_label("DNS Provider"), False, False, 0)
+        dns_row = Gtk.Box(spacing=6, homogeneous=True)
+        self.dns_btns = {}
+        for key, lbl in (("dhcp", "DHCP"), ("cloudflare", "Cloudflare"), ("google", "Google"), ("custom", "Custom")):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("a786-btn")
+            b.set_tooltip_text(f"Set DNS to {lbl}")
+            b.connect("clicked", lambda _w, k=key: self._set_dns(k))
+            dns_row.pack_start(b, True, True, 0)
+            self.dns_btns[key] = b
+        self.root.pack_start(dns_row, False, False, 0)
+
+        # Inline input bar (hidden until password or custom DNS is needed)
+        self.prompt_box = Gtk.Box(spacing=6)
+        self.prompt_entry = Gtk.Entry()
+        self.prompt_entry.get_style_context().add_class("a786-entry")
+        self.prompt_ok = Gtk.Button(label="Apply")
+        self.prompt_ok.get_style_context().add_class("a786-btn")
+        self.prompt_cancel = Gtk.Button(label="✕")
+        self.prompt_cancel.get_style_context().add_class("a786-btn")
+        self.prompt_cancel.connect("clicked", lambda *_: self.prompt_box.hide())
+        self.prompt_box.pack_start(self.prompt_entry, True, True, 0)
+        self.prompt_box.pack_start(self.prompt_ok, False, False, 0)
+        self.prompt_box.pack_start(self.prompt_cancel, False, False, 0)
+        self.prompt_box.set_no_show_all(True)
+        self.prompt_ok_handler = None
+        self.prompt_ok.connect("clicked", lambda *_: self._submit_prompt())
+        self.prompt_entry.connect("activate", lambda *_: self._submit_prompt())
+        self.root.pack_start(self.prompt_box, False, False, 4)
+
+        self.root.pack_start(sep(), False, False, 0)
+
+        # Scrollable networks list
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(150)
+        scroll.set_max_content_height(260)
+        self.net_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll.add(self.net_box)
+        self.root.pack_start(scroll, True, True, 0)
+
+    def _show_prompt(self, placeholder, secret, callback):
+        self.prompt_entry.set_text("")
+        self.prompt_entry.set_placeholder_text(placeholder)
+        self.prompt_entry.set_visibility(not secret)
+        self.prompt_ok_handler = callback
+        self.prompt_box.show_all()
+        self.prompt_entry.grab_focus()
+
+    def _submit_prompt(self):
+        val = self.prompt_entry.get_text().strip()
+        self.prompt_box.hide()
+        if val and self.prompt_ok_handler:
+            self.prompt_ok_handler(val)
+
+    def _on_toggle(self, switch, _pspec):
+        if self._ignore_switch:
+            return
+        state = "on" if switch.get_active() else "off"
+        threading.Thread(
+            target=lambda: (cmd_out(["nmcli", "radio", "wifi", state]), GLib.idle_add(self._refresh_all)),
+            daemon=True,
+        ).start()
+
+    def _on_auto_band(self, switch, _pspec):
+        """Off keeps this network on the band it is using now."""
+        if self._ignore_switch or not self.active_ssid:
+            return
+        band = "" if switch.get_active() else {"5GHz": "a", "2.4GHz": "bg"}.get(self.band_now, "")
+        con = self.active_con
+        threading.Thread(target=lambda: (cmd_out(["nmcli", "con", "mod", con, "802-11-wireless.band", band]),
+                                         cmd_out(["nmcli", "con", "up", con], timeout=18),
+                                         GLib.idle_add(self._refresh_all)), daemon=True).start()
+
+    def _rescan(self):
+        self.sub_lbl.set_text("SCANNING...")
+        threading.Thread(
+            target=lambda: (cmd_out(["nmcli", "device", "wifi", "rescan"], timeout=10), GLib.idle_add(self._refresh_all)),
+            daemon=True,
+        ).start()
+
+    def _set_dns(self, mode):
+        if not self.active_con:
+            return
+        if mode == "custom":
+            self._show_prompt("e.g. 9.9.9.9, 149.112.112.112", False, lambda v: self._apply_dns(mode, v))
+            return
+        dns_map = {"dhcp": "", "cloudflare": "1.1.1.1 1.0.0.1", "google": "8.8.8.8 8.8.4.4"}
+        self._apply_dns(mode, dns_map[mode])
+
+    def _apply_dns(self, mode, value):
+        con = self.active_con
+        def worker():
+            if mode == "dhcp":
+                cmd_out(["nmcli", "con", "mod", con, "ipv4.ignore-auto-dns", "no", "ipv4.dns", ""])
+            else:
+                cmd_out(["nmcli", "con", "mod", con, "ipv4.ignore-auto-dns", "yes", "ipv4.dns", value.replace(",", " ")])
+            cmd_out(["nmcli", "con", "up", con], timeout=12)
+            GLib.idle_add(self._refresh_all)
+        self.sub_lbl.set_text(f"SETTING DNS ({mode.upper()})...")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_qr(self):
+        if not self.active_ssid or not shutil.which("qrencode"):
+            return
+        rc, out, _ = cmd_out(["nmcli", "-s", "-g", "802-11-wireless-security.psk", "con", "show", self.active_con])
+        psk = out if rc == 0 else ""
+        auth = "WPA" if psk else "nopass"
+        payload = f"WIFI:T:{auth};S:{self.active_ssid};P:{psk};;"
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            qr_path = tf.name
+        rc, _, _ = cmd_out(["qrencode", "-o", qr_path, "-s", "6", "-m", "2", payload])
+        if rc != 0:
+            Path(qr_path).unlink(missing_ok=True)
+            return
+        self.allow_focus_close = False
+        dlg = Gtk.Dialog(title="Wi-Fi QR Code", transient_for=self, modal=True)
+        dlg.get_style_context().add_class("a786-popup")
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+        lbl = Gtk.Label(label=f"Scan to join {self.active_ssid}")
+        lbl.get_style_context().add_class("a786-title")
+        box.pack_start(lbl, False, False, 0)
+        img = Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file(qr_path))
+        box.pack_start(img, False, False, 0)
+        close_b = Gtk.Button(label="Close")
+        close_b.get_style_context().add_class("a786-btn")
+        close_b.connect("clicked", lambda *_: dlg.destroy())
+        box.pack_start(close_b, False, False, 0)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+        Path(qr_path).unlink(missing_ok=True)
+        self.allow_focus_close = True
+
+    def _connect_network(self, ssid, secured, known):
+        def do_connect(password=None):
+            def worker():
+                if known and not password:
+                    cmd_out(["nmcli", "con", "up", ssid], timeout=18)
+                elif password:
+                    cmd_out(["nmcli", "dev", "wifi", "connect", ssid, "password", password], timeout=18)
+                else:
+                    cmd_out(["nmcli", "dev", "wifi", "connect", ssid], timeout=18)
+                GLib.idle_add(self._refresh_all)
+            self.sub_lbl.set_text(f"CONNECTING TO {ssid}...")
+            threading.Thread(target=worker, daemon=True).start()
+
+        if secured and not known:
+            self._show_prompt(f"Password for {ssid}", True, do_connect)
+        else:
+            do_connect()
+
+    def _refresh_all(self):
+        threading.Thread(target=self._fetch_state, daemon=True).start()
+
+    def _tick_stats(self):
+        threading.Thread(target=self._fetch_stats, daemon=True).start()
+        return True
+
+    def _fetch_state(self):
+        rc_r, radio, _ = cmd_out(["nmcli", "radio", "wifi"])
+        wifi_on = (rc_r == 0 and radio.strip() == "enabled")
+
+        # Active connection (prefer Wi-Fi, fall back to Ethernet)
+        rc_a, act_out, _ = cmd_out(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "con", "show", "--active"])
+        active_con, active_dev, active_type = "", "", ""
+        if rc_a == 0:
+            for line in act_out.splitlines():
+                parts = line.split(":")
+                if len(parts) >= 3 and parts[1] in ("802-11-wireless", "802-3-ethernet"):
+                    active_con, active_type, active_dev = parts[0], parts[1], parts[2]
+                    if active_type == "802-11-wireless":
+                        break
+
+        ip_addr, gw_addr, dns_mode = "—", "—", "dhcp"
+        if active_dev:
+            rc, ip_out, _ = cmd_out(["nmcli", "-g", "IP4.ADDRESS", "dev", "show", active_dev])
+            if rc == 0 and ip_out:
+                ip_addr = ip_out.splitlines()[0].split("/")[0]
+            rc, gw_out, _ = cmd_out(["nmcli", "-g", "IP4.GATEWAY", "dev", "show", active_dev])
+            if rc == 0 and gw_out:
+                gw_addr = gw_out.splitlines()[0]
+        if active_con:
+            rc, d_out, _ = cmd_out(["nmcli", "-g", "ipv4.dns", "con", "show", active_con])
+            d_clean = d_out.replace(",", " ").strip()
+            if "1.1.1.1" in d_clean:
+                dns_mode = "cloudflare"
+            elif "8.8.8.8" in d_clean:
+                dns_mode = "google"
+            elif d_clean:
+                dns_mode = "custom"
+
+        # Known saved Wi-Fi connections
+        known = set()
+        rc, k_out, _ = cmd_out(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show"])
+        if rc == 0:
+            for line in k_out.splitlines():
+                parts = line.split(":")
+                if len(parts) >= 2 and parts[1] == "802-11-wireless":
+                    known.add(parts[0])
+
+        # Nearby Wi-Fi scan list
+        nets = []
+        seen = set()
+        if wifi_on:
+            rc, w_out, _ = cmd_out(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY,CHAN", "dev", "wifi", "list"])
+            if rc == 0:
+                for line in w_out.splitlines():
+                    parts = re.split(r"(?<!\\):", line)
+                    if len(parts) < 5:
+                        continue
+                    act, ssid, sig, sec, chan = parts[0] == "yes", parts[1].replace("\\:", ":"), parts[2], parts[3], parts[4]
+                    if not ssid or ssid in seen:
+                        continue
+                    seen.add(ssid)
+                    band = "5GHz" if (chan.isdigit() and int(chan) >= 36) else "2.4GHz"
+                    nets.append((act, ssid, int(sig) if sig.isdigit() else 0, bool(sec and sec != "--"), band))
+                nets.sort(key=lambda x: (not x[0], -x[2]))
+
+        GLib.idle_add(self._apply_state, wifi_on, active_con, active_dev, active_type, ip_addr, gw_addr, dns_mode, known, nets)
+        self._fetch_stats(active_dev)
+
+    def _fetch_stats(self, dev=None):
+        iface = dev or self.active_dev if hasattr(self, "active_dev") else ""
+        if not iface:
+            return
+        rx, tx = read_net_bytes(iface)
+        now = time.monotonic()
+        rx_rate = tx_rate = 0.0
+        if self.last_t > 0 and now > self.last_t:
+            dt = now - self.last_t
+            rx_rate = max(0.0, (rx - self.last_rx) / dt)
+            tx_rate = max(0.0, (tx - self.last_tx) / dt)
+        self.last_rx, self.last_tx, self.last_t = rx, tx, now
+
+        ping_ms, loss = "—", "—"
+        rc, p_out, _ = cmd_out(["ping", "-c", "1", "-W", "1", "1.1.1.1"], timeout=3)
+        if rc == 0:
+            m = re.search(r"time=([\d.]+)\s*ms", p_out)
+            if m:
+                ping_ms = f"{float(m.group(1)):.0f} ms"
+            loss = "0%"
+        else:
+            loss = "100%"
+
+        GLib.idle_add(self._apply_stats, ping_ms, loss, fmt_rate(rx_rate), fmt_rate(tx_rate), fmt_bytes(rx), fmt_bytes(tx))
+
+    def _apply_stats(self, ping_ms, loss, rx_r, tx_r, rx_t, tx_t):
+        self.stat_labels["ping"].set_text(ping_ms)
+        self.stat_labels["loss"].set_text(loss)
+        self.stat_labels["rx_rate"].set_text(rx_r)
+        self.stat_labels["tx_rate"].set_text(tx_r)
+        self.stat_labels["rx_tot"].set_text(rx_t)
+        self.stat_labels["tx_tot"].set_text(tx_t)
+
+    def _apply_state(self, wifi_on, active_con, active_dev, active_type, ip_addr, gw_addr, dns_mode, known, nets):
+        self.active_con = active_con
+        self.active_dev = active_dev
+        self.active_ssid = active_con if active_type == "802-11-wireless" else ""
+        self._ignore_switch = True
+        self.switch.set_active(wifi_on)
+        self._ignore_switch = False
+
+        if active_con:
+            self.ssid_lbl.set_text(active_con)
+            kind = "WI-FI CONNECTED" if active_type == "802-11-wireless" else "ETHERNET CONNECTED"
+            self.sub_lbl.set_text(kind)
+            self.icon_lbl.set_markup(f'<span size="x-large">{"󰖩" if active_type == "802-11-wireless" else "󰈀"}</span>')
+        else:
+            self.ssid_lbl.set_text("Disconnected" if wifi_on else "Wi-Fi Off")
+            self.sub_lbl.set_text("NO ACTIVE CONNECTION")
+            self.icon_lbl.set_markup('<span size="x-large">󰖪</span>')
+
+        self.stat_labels["ip"].set_text(ip_addr)
+        self.stat_labels["gw"].set_text(gw_addr)
+
+        band_set = ""
+        if self.active_ssid:
+            band_set = cmd_out(["nmcli", "-g", "802-11-wireless.band", "con", "show", active_con])[1]
+        self._ignore_switch = True
+        self.auto_band.set_active(not band_set)
+        self._ignore_switch = False
+        self.auto_band.set_sensitive(bool(self.active_ssid))
+        self.band_now = next((n[4] for n in nets if n[0]), "")
+
+        band_txt = "Wired" if active_type == "802-3-ethernet" else "—"
+        for act, _ssid, _sig, _sec, band in nets:
+            if act:
+                band_txt = band.upper()
+                break
+        self.band_lbl.set_text(band_txt)
+
+        for k, b in self.dns_btns.items():
+            sc = b.get_style_context()
+            if k == dns_mode:
+                sc.add_class("a786-btn-active")
+            else:
+                sc.remove_class("a786-btn-active")
+
+        for child in self.net_box.get_children():
+            self.net_box.remove(child)
+
+        known_nets = [n for n in nets if n[1] in known or n[0]]
+        other_nets = [n for n in nets if n[1] not in known and not n[0]]
+
+        def add_net_row(act, ssid, sig, sec, _band, is_known):
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("a786-row")
+            if act:
+                btn.get_style_context().add_class("a786-row-connected")
+            row = Gtk.Box(spacing=8)
+            sig_icon = "󰤨" if sig >= 75 else "󰤥" if sig >= 50 else "󰤢" if sig >= 25 else "󰤟"
+            row.pack_start(Gtk.Label(label=sig_icon), False, False, 0)
+            mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            nm = Gtk.Label(label=ssid)
+            nm.set_xalign(0)
+            mid.pack_start(nm, False, False, 0)
+            if act:
+                st = Gtk.Label(label="Connected")
+                st.set_xalign(0)
+                st.get_style_context().add_class("a786-subtitle")
+                mid.pack_start(st, False, False, 0)
+            row.pack_start(mid, True, True, 0)
+            if sec:
+                lk = Gtk.Label(label="󰌾")
+                lk.get_style_context().add_class("a786-stat-label")
+                row.pack_end(lk, False, False, 0)
+            btn.add(row)
+            if act:
+                btn.connect("clicked", lambda *_: threading.Thread(
+                    target=lambda: (cmd_out(["nmcli", "con", "down", active_con]), GLib.idle_add(self._refresh_all)),
+                    daemon=True,
+                ).start())
+            else:
+                btn.connect("clicked", lambda _w, s=ssid, sc=sec, kn=is_known: self._connect_network(s, sc, kn))
+            self.net_box.pack_start(btn, False, False, 0)
+
+        if known_nets:
+            self.net_box.pack_start(section_label("Known Networks"), False, False, 0)
+            for n in known_nets:
+                add_net_row(*n, True)
+        if other_nets:
+            self.net_box.pack_start(section_label("Other Networks"), False, False, 0)
+            for n in other_nets:
+                add_net_row(*n, False)
+        if not nets:
+            empty = Gtk.Label(label="No Wi-Fi networks detected" if wifi_on else "Turn Wi-Fi on to scan")
+            empty.set_xalign(0)
+            empty.get_style_context().add_class("a786-stat-label")
+            self.net_box.pack_start(empty, False, False, 6)
+        self.net_box.show_all()
+
+
+# ------------------------------------------------------------------ Bluetooth Panel
+class BluetoothPanel(PopupPanel):
+    def __init__(self):
+        super().__init__("bluetooth", width=360, anchor="right")
+        self._ignore_switch = False
+        self._build()
+        self._refresh()
+
+    def _build(self):
+        hdr = Gtk.Box(spacing=10)
+        ic = Gtk.Label()
+        ic.set_markup('<span size="x-large">󰂯</span>')
+        ic.get_style_context().add_class("a786-accent")
+        hdr.pack_start(ic, False, False, 0)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        self.title_lbl = Gtk.Label(label="Bluetooth")
+        self.title_lbl.set_xalign(0)
+        self.title_lbl.get_style_context().add_class("a786-title")
+        self.sub_lbl = Gtk.Label(label="Checking...")
+        self.sub_lbl.set_xalign(0)
+        self.sub_lbl.get_style_context().add_class("a786-subtitle")
+        tbox.pack_start(self.title_lbl, False, False, 0)
+        tbox.pack_start(self.sub_lbl, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+        hdr.pack_start(icon_btn("󰑐", "Scan for devices", self._scan), False, False, 0)
+        self.switch = Gtk.Switch()
+        self.switch.set_valign(Gtk.Align.CENTER)
+        self.switch.connect("notify::active", self._on_toggle)
+        hdr.pack_start(self.switch, False, False, 0)
+        self.root.pack_start(hdr, False, False, 0)
+        self.root.pack_start(sep(), False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(120)
+        scroll.set_max_content_height(260)
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll.add(self.list_box)
+        self.root.pack_start(scroll, True, True, 0)
+
+        self.root.pack_start(sep(), False, False, 0)
+        adv = Gtk.Button(label="Open Bluetooth Manager")
+        adv.get_style_context().add_class("a786-btn")
+        adv.connect("clicked", lambda *_: (subprocess.Popen(["blueman-manager"], start_new_session=True), self.destroy()))
+        self.root.pack_start(adv, False, False, 0)
+
+    def _on_toggle(self, switch, _pspec):
+        if self._ignore_switch:
+            return
+        cmd = "on" if switch.get_active() else "off"
+        threading.Thread(
+            target=lambda: (cmd_out(["bluetoothctl", "power", cmd]), GLib.idle_add(self._refresh)),
+            daemon=True,
+        ).start()
+
+    def _scan(self):
+        self.sub_lbl.set_text("SCANNING (4s)...")
+        def worker():
+            cmd_out(["bluetoothctl", "--timeout", "4", "scan", "on"], timeout=7)
+            GLib.idle_add(self._refresh)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh(self):
+        threading.Thread(target=self._fetch, daemon=True).start()
+
+    def _fetch(self):
+        rc, show, _ = cmd_out(["bluetoothctl", "show"])
+        if rc != 0:
+            GLib.idle_add(self._apply, False, False, [], [])
+            return
+        powered = "Powered: yes" in show
+        paired, available = [], []
+        if powered:
+            _, p_out, _ = cmd_out(["bluetoothctl", "devices", "Paired"])
+            paired_macs = set()
+            for line in p_out.splitlines():
+                m = re.match(r"Device\s+([0-9A-F:]{17})\s+(.*)", line)
+                if m:
+                    mac, name = m.group(1), m.group(2)
+                    paired_macs.add(mac)
+                    _, info, _ = cmd_out(["bluetoothctl", "info", mac])
+                    conn = "Connected: yes" in info
+                    bm = re.search(r"Battery Percentage:.*\((\d+)\)", info)
+                    batt = f"{bm.group(1)}%" if bm else ""
+                    paired.append((mac, name, conn, batt))
+            _, a_out, _ = cmd_out(["bluetoothctl", "devices"])
+            for line in a_out.splitlines():
+                m = re.match(r"Device\s+([0-9A-F:]{17})\s+(.*)", line)
+                if m and m.group(1) not in paired_macs:
+                    available.append((m.group(1), m.group(2)))
+        GLib.idle_add(self._apply, True, powered, paired, available)
+
+    def _apply(self, has_adapter, powered, paired, available):
+        self._ignore_switch = True
+        self.switch.set_active(powered)
+        self.switch.set_sensitive(has_adapter)
+        self._ignore_switch = False
+        self.sub_lbl.set_text("NO ADAPTER FOUND" if not has_adapter else ("POWERED ON" if powered else "POWERED OFF"))
+        for c in self.list_box.get_children():
+            self.list_box.remove(c)
+        if paired:
+            self.list_box.pack_start(section_label("Paired Devices"), False, False, 0)
+            for mac, name, conn, batt in paired:
+                btn = Gtk.Button()
+                btn.get_style_context().add_class("a786-row")
+                if conn:
+                    btn.get_style_context().add_class("a786-row-connected")
+                row = Gtk.Box(spacing=8)
+                row.pack_start(Gtk.Label(label="󰂱" if conn else "󰂯"), False, False, 0)
+                lbl = Gtk.Label(label=name)
+                lbl.set_xalign(0)
+                row.pack_start(lbl, True, True, 0)
+                tail = f"Connected {batt}".strip() if conn else "Pair"
+                tl = Gtk.Label(label=batt if (conn and batt) else ("Connected" if conn else ""))
+                tl.get_style_context().add_class("a786-subtitle")
+                row.pack_end(tl, False, False, 0)
+                btn.add(row)
+                action = "disconnect" if conn else "connect"
+                btn.connect("clicked", lambda _w, m=mac, a=action: threading.Thread(
+                    target=lambda: (cmd_out(["bluetoothctl", a, m], timeout=12), GLib.idle_add(self._refresh)),
+                    daemon=True,
+                ).start())
+                self.list_box.pack_start(btn, False, False, 0)
+        if available:
+            self.list_box.pack_start(section_label("Nearby Devices"), False, False, 0)
+            for mac, name in available[:12]:
+                btn = Gtk.Button(label=f"󰂯  {name}")
+                btn.set_xalign(0) if hasattr(btn, "set_xalign") else None
+                btn.get_style_context().add_class("a786-row")
+                btn.connect("clicked", lambda _w, m=mac: threading.Thread(
+                    target=lambda: (cmd_out(["bluetoothctl", "pair", m], timeout=15), cmd_out(["bluetoothctl", "connect", m], timeout=15), GLib.idle_add(self._refresh)),
+                    daemon=True,
+                ).start())
+                self.list_box.pack_start(btn, False, False, 0)
+        if not paired and not available:
+            msg = Gtk.Label(label="No Bluetooth adapter detected" if not has_adapter else "No devices found. Click refresh to scan.")
+            msg.get_style_context().add_class("a786-stat-label")
+            self.list_box.pack_start(msg, False, False, 8)
+        self.list_box.show_all()
+
+
+# ------------------------------------------------------------------ Battery Panel
+class BatteryPanel(PopupPanel):
+    def __init__(self):
+        super().__init__("battery", width=330, anchor="right")
+        self._build()
+        self._refresh()
+        self.every(4000, self._refresh)
+
+    def _build(self):
+        hdr = Gtk.Box(spacing=10)
+        self.icon_lbl = Gtk.Label()
+        self.icon_lbl.set_markup('<span size="x-large">󰁹</span>')
+        self.icon_lbl.get_style_context().add_class("a786-accent")
+        hdr.pack_start(self.icon_lbl, False, False, 0)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        self.pct_lbl = Gtk.Label(label="Battery")
+        self.pct_lbl.set_xalign(0)
+        self.pct_lbl.get_style_context().add_class("a786-title")
+        self.state_lbl = Gtk.Label(label="Checking...")
+        self.state_lbl.set_xalign(0)
+        self.state_lbl.get_style_context().add_class("a786-subtitle")
+        tbox.pack_start(self.pct_lbl, False, False, 0)
+        tbox.pack_start(self.state_lbl, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+        self.root.pack_start(hdr, False, False, 0)
+        self.root.pack_start(sep(), False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=14, row_spacing=5)
+        self.stats = {}
+        for r, (k, l) in enumerate((("power", "Power Draw"), ("health", "Battery Health"), ("cycles", "Cycle Count"), ("adapter", "Charger"))):
+            lk = Gtk.Label(label=l)
+            lk.set_xalign(0)
+            lk.get_style_context().add_class("a786-stat-label")
+            lv = Gtk.Label(label="—")
+            lv.set_xalign(1)
+            lv.set_hexpand(True)
+            lv.get_style_context().add_class("a786-stat-value")
+            grid.attach(lk, 0, r, 1, 1)
+            grid.attach(lv, 1, r, 1, 1)
+            self.stats[k] = lv
+        self.root.pack_start(grid, False, False, 0)
+
+        self.root.pack_start(sep(), False, False, 0)
+        self.root.pack_start(section_label("Power Profile"), False, False, 0)
+        prow = Gtk.Box(spacing=6, homogeneous=True)
+        self.prof_btns = {}
+        for key, lbl in (("power-saver", "Saver"), ("balanced", "Balanced"), ("performance", "Perf")):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("a786-btn")
+            b.connect("clicked", lambda _w, k=key: self._set_profile(k))
+            prow.pack_start(b, True, True, 0)
+            self.prof_btns[key] = b
+        self.root.pack_start(prow, False, False, 0)
+
+    def _set_profile(self, prof):
+        if not shutil.which("powerprofilesctl"):
+            return
+        cmd_out(["powerprofilesctl", "set", prof])
+        self._refresh()
+
+    def _find_bat(self):
+        base = Path("/sys/class/power_supply")
+        bat, ac = None, None
+        if base.is_dir():
+            for p in sorted(base.iterdir()):
+                t = (p / "type")
+                if not t.is_file():
+                    continue
+                kind = t.read_text().strip()
+                if kind == "Battery" and (not (p / "scope").exists() or (p / "scope").read_text().strip() != "Device"):
+                    bat = p
+                elif kind == "Mains":
+                    ac = p
+        return bat, ac
+
+    def _refresh(self):
+        bat, ac = self._find_bat()
+        if bat:
+            cap = (bat / "capacity").read_text().strip() if (bat / "capacity").exists() else "?"
+            st = (bat / "status").read_text().strip() if (bat / "status").exists() else "Unknown"
+            self.pct_lbl.set_text(f"{cap}%")
+            self.state_lbl.set_text(st.upper())
+            # Power draw
+            pw = "—"
+            if (bat / "power_now").exists():
+                pw = f"{int((bat / 'power_now').read_text().strip()) / 1e6:.1f} W"
+            elif (bat / "current_now").exists() and (bat / "voltage_now").exists():
+                c = int((bat / "current_now").read_text().strip())
+                v = int((bat / "voltage_now").read_text().strip())
+                pw = f"{(c * v) / 1e12:.1f} W"
+            self.stats["power"].set_text(pw)
+            # Health
+            hl = "—"
+            for full, des in (("energy_full", "energy_full_design"), ("charge_full", "charge_full_design")):
+                if (bat / full).exists() and (bat / des).exists():
+                    fv = int((bat / full).read_text().strip())
+                    dv = int((bat / des).read_text().strip())
+                    if dv > 0:
+                        hl = f"{min(100, round(fv * 100 / dv))}%"
+                        break
+            self.stats["health"].set_text(hl)
+            cyc = (bat / "cycle_count").read_text().strip() if (bat / "cycle_count").exists() else "—"
+            self.stats["cycles"].set_text(cyc)
+        else:
+            self.pct_lbl.set_text("AC Power")
+            self.state_lbl.set_text("NO BATTERY DETECTED")
+            for k in ("power", "health", "cycles"):
+                self.stats[k].set_text("—")
+        online = "Plugged in" if (ac and (ac / "online").exists() and (ac / "online").read_text().strip() == "1") else ("Unplugged" if ac else "—")
+        self.stats["adapter"].set_text(online)
+
+        cur_prof = ""
+        if shutil.which("powerprofilesctl"):
+            rc, out, _ = cmd_out(["powerprofilesctl", "get"])
+            if rc == 0:
+                cur_prof = out.strip()
+        for k, b in self.prof_btns.items():
+            sc = b.get_style_context()
+            b.set_sensitive(bool(cur_prof))
+            if k == cur_prof:
+                sc.add_class("a786-btn-active")
+            else:
+                sc.remove_class("a786-btn-active")
+        return True
+
+
+# ------------------------------------------------------------------ Audio Panel
+class AudioPanel(PopupPanel):
+    def __init__(self):
+        super().__init__("audio", width=360, anchor="right")
+        self._ignore_scale = False
+        self._build()
+        self._refresh()
+
+    def _build(self):
+        hdr = Gtk.Box(spacing=10)
+        self.ic = Gtk.Label()
+        self.ic.set_markup('<span size="x-large">󰕾</span>')
+        self.ic.get_style_context().add_class("a786-accent")
+        hdr.pack_start(self.ic, False, False, 0)
+        tl = Gtk.Label(label="Audio")
+        tl.set_xalign(0)
+        tl.get_style_context().add_class("a786-title")
+        hdr.pack_start(tl, True, True, 0)
+        self.mute_btn = icon_btn("󰖁", "Mute output", self._toggle_mute)
+        hdr.pack_start(self.mute_btn, False, False, 0)
+        self.root.pack_start(hdr, False, False, 0)
+        self.root.pack_start(sep(), False, False, 0)
+
+        # Output slider
+        ol = Gtk.Box()
+        ol.pack_start(section_label("Output Volume"), True, True, 0)
+        self.out_pct = Gtk.Label(label="0%")
+        self.out_pct.get_style_context().add_class("a786-stat-value")
+        ol.pack_end(self.out_pct, False, False, 0)
+        self.root.pack_start(ol, False, False, 0)
+        self.out_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
+        self.out_scale.set_draw_value(False)
+        self.out_scale.connect("value-changed", self._on_out_vol)
+        self.root.pack_start(self.out_scale, False, False, 0)
+
+        # Mic slider
+        ml = Gtk.Box()
+        ml.pack_start(section_label("Microphone"), True, True, 0)
+        self.mic_pct = Gtk.Label(label="0%")
+        self.mic_pct.get_style_context().add_class("a786-stat-value")
+        ml.pack_end(self.mic_pct, False, False, 0)
+        self.root.pack_start(ml, False, False, 0)
+        self.mic_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
+        self.mic_scale.set_draw_value(False)
+        self.mic_scale.connect("value-changed", self._on_mic_vol)
+        self.root.pack_start(self.mic_scale, False, False, 0)
+
+        self.root.pack_start(sep(), False, False, 0)
+        self.sinks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.root.pack_start(self.sinks_box, False, False, 0)
+
+        self.root.pack_start(sep(), False, False, 0)
+        adv = Gtk.Button(label="Open Audio Mixer (pavucontrol)")
+        adv.get_style_context().add_class("a786-btn")
+        adv.connect("clicked", lambda *_: (subprocess.Popen(["pavucontrol"], start_new_session=True), self.destroy()))
+        self.root.pack_start(adv, False, False, 0)
+
+    def _on_out_vol(self, scale):
+        if self._ignore_scale:
+            return
+        v = int(scale.get_value())
+        self.out_pct.set_text(f"{v}%")
+        cmd_out(["pamixer", "--set-volume", str(v)])
+
+    def _on_mic_vol(self, scale):
+        if self._ignore_scale:
+            return
+        v = int(scale.get_value())
+        self.mic_pct.set_text(f"{v}%")
+        cmd_out(["pamixer", "--default-source", "--set-volume", str(v)])
+
+    def _toggle_mute(self):
+        cmd_out(["pamixer", "-t"])
+        self._refresh()
+
+    def _refresh(self):
+        self._ignore_scale = True
+        rc, vol, _ = cmd_out(["pamixer", "--get-volume"])
+        _, muted, _ = cmd_out(["pamixer", "--get-mute"])
+        if rc == 0 and vol.isdigit():
+            self.out_scale.set_value(int(vol))
+            self.out_pct.set_text("muted" if muted == "true" else f"{vol}%")
+        rc, mvol, _ = cmd_out(["pamixer", "--default-source", "--get-volume"])
+        if rc == 0 and mvol.isdigit():
+            self.mic_scale.set_value(int(mvol))
+            self.mic_pct.set_text(f"{mvol}%")
+        self._ignore_scale = False
+
+        for c in self.sinks_box.get_children():
+            self.sinks_box.remove(c)
+        self.sinks_box.pack_start(section_label("Output Devices"), False, False, 0)
+        _, def_sink, _ = cmd_out(["pactl", "get-default-sink"])
+        rc, out, _ = cmd_out(["pactl", "list", "sinks"])
+        if rc == 0:
+            name, desc = "", ""
+            sinks = []
+            for line in out.splitlines() + ["Sink #END"]:
+                if line.startswith("Sink #"):
+                    if name:
+                        sinks.append((name, desc or name))
+                    name, desc = "", ""
+                elif line.strip().startswith("Name: "):
+                    name = line.split("Name: ", 1)[1].strip()
+                elif line.strip().startswith("Description: "):
+                    desc = line.split("Description: ", 1)[1].strip()
+            for nm, ds in sinks:
+                btn = Gtk.Button(label=ds)
+                btn.get_style_context().add_class("a786-row")
+                if nm == def_sink:
+                    btn.get_style_context().add_class("a786-row-connected")
+                btn.connect("clicked", lambda _w, s=nm: (cmd_out(["pactl", "set-default-sink", s]), self._refresh()))
+                self.sinks_box.pack_start(btn, False, False, 0)
+        self.sinks_box.show_all()
+
+
+# ------------------------------------------------------------------ Display Panel
+class DisplayPanel(PopupPanel):
+    def __init__(self):
+        super().__init__("display", width=360, anchor="right")
+        self._ignore_scale = False
+        self._build()
+
+    def _build(self):
+        hdr = Gtk.Box(spacing=10)
+        ic = Gtk.Label()
+        ic.set_markup('<span size="x-large">󰍹</span>')
+        ic.get_style_context().add_class("a786-accent")
+        hdr.pack_start(ic, False, False, 0)
+        tl = Gtk.Label(label="Displays")
+        tl.set_xalign(0)
+        tl.get_style_context().add_class("a786-title")
+        hdr.pack_start(tl, True, True, 0)
+        self.root.pack_start(hdr, False, False, 0)
+        self.root.pack_start(sep(), False, False, 0)
+
+        # Brightness slider if backlight exists
+        rc, bout, _ = cmd_out(["brightnessctl", "-m"])
+        if rc == 0 and "," in bout:
+            pct = bout.split(",")[3].strip().rstrip("%")
+            if pct.isdigit():
+                bl = Gtk.Box()
+                bl.pack_start(section_label("Brightness"), True, True, 0)
+                self.b_pct = Gtk.Label(label=f"{pct}%")
+                self.b_pct.get_style_context().add_class("a786-stat-value")
+                bl.pack_end(self.b_pct, False, False, 0)
+                self.root.pack_start(bl, False, False, 0)
+                sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 5)
+                sc.set_draw_value(False)
+                sc.set_value(int(pct))
+                sc.connect("value-changed", self._on_bright)
+                self.root.pack_start(sc, False, False, 0)
+                self.root.pack_start(sep(), False, False, 0)
+
+        # Connected monitors list
+        self.root.pack_start(section_label("Connected Monitors"), False, False, 0)
+        self.mons = self._query_monitors()
+        for name, res, primary in self.mons:
+            row = Gtk.Box(spacing=8)
+            lbl = Gtk.Label(label=f"󰍹  {name}{' (primary)' if primary else ''}")
+            lbl.set_xalign(0)
+            rl = Gtk.Label(label=res)
+            rl.get_style_context().add_class("a786-stat-value")
+            row.pack_start(lbl, True, True, 0)
+            row.pack_end(rl, False, False, 0)
+            self.root.pack_start(row, False, False, 2)
+
+        if len(self.mons) >= 2:
+            self.root.pack_start(sep(), False, False, 0)
+            self.root.pack_start(section_label("Layout Presets"), False, False, 0)
+            prow = Gtk.Box(spacing=6, homogeneous=True)
+            for key, lbl in (("mirror", "Mirror"), ("extend", "Extend"), ("ext", "Ext Only")):
+                b = Gtk.Button(label=lbl)
+                b.get_style_context().add_class("a786-btn")
+                b.connect("clicked", lambda _w, k=key: self._apply_preset(k))
+                prow.pack_start(b, True, True, 0)
+            self.root.pack_start(prow, False, False, 0)
+
+        self.root.pack_start(sep(), False, False, 0)
+        adv = Gtk.Button(label="Open Display Layout (arandr)")
+        adv.get_style_context().add_class("a786-btn")
+        adv.connect("clicked", lambda *_: (subprocess.Popen(["arandr"], start_new_session=True), self.destroy()))
+        self.root.pack_start(adv, False, False, 0)
+
+    def _on_bright(self, scale):
+        v = int(scale.get_value())
+        self.b_pct.set_text(f"{v}%")
+        cmd_out(["brightnessctl", "set", f"{v}%"])
+
+    def _query_monitors(self):
+        rc, out, _ = cmd_out(["xrandr", "--query"])
+        mons = []
+        if rc == 0:
+            for line in out.splitlines():
+                m = re.match(r"^(\S+)\s+connected\s+(primary\s+)?(\d+x\d+)?", line)
+                if m:
+                    mons.append((m.group(1), m.group(3) or "off", bool(m.group(2))))
+        return mons
+
+    def _apply_preset(self, key):
+        if len(self.mons) < 2:
+            return
+        m1, m2 = self.mons[0][0], self.mons[1][0]
+        if key == "mirror":
+            cmd_out(["xrandr", "--output", m1, "--auto", "--output", m2, "--auto", "--same-as", m1])
+        elif key == "extend":
+            cmd_out(["xrandr", "--output", m1, "--auto", "--primary", "--output", m2, "--auto", "--right-of", m1])
+        elif key == "ext":
+            cmd_out(["xrandr", "--output", m1, "--off", "--output", m2, "--auto", "--primary"])
+        subprocess.Popen([str(Path.home() / ".config/polybar/launch.sh")], start_new_session=True)
+
+
+# ------------------------------------------------------------------ Calendar Panel
+class CalendarPanel(PopupPanel):
+    def __init__(self):
+        super().__init__("calendar", width=300, anchor="center")
+        cal = Gtk.Calendar()
+        self.root.pack_start(cal, True, True, 0)
+
+
+PANELS = {
+    "wifi": WifiPanel,
+    "bluetooth": BluetoothPanel,
+    "battery": BatteryPanel,
+    "audio": AudioPanel,
+    "display": DisplayPanel,
+    "calendar": CalendarPanel,
+}
+
+
+if __name__ == "__main__":
+    name = sys.argv[1] if len(sys.argv) > 1 else ""
+    if name not in PANELS:
+        print(f"Usage: a-786-panel [{'|'.join(PANELS)}]", file=sys.stderr)
+        sys.exit(1)
+    fh, pid_path = a786_ui.toggle_lock(f"panel-{name}")
+    try:
+        win = PANELS[name]()
+        win.show_all()
+        Gtk.main()
+    finally:
+        a786_ui.cleanup_lock(fh, pid_path)

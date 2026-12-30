@@ -1,0 +1,169 @@
+# Managed by a-786. Put your own changes in ~/.config/i3/user.conf
+set $mod Mod4
+set $alt Mod1
+set $bin ~/.local/bin
+
+font pango:JetBrainsMono Nerd Font 10
+
+include ~/.local/state/a-786/current/i3-colors.conf
+
+default_border pixel 2
+default_floating_border pixel 2
+gaps inner 10
+gaps outer 0
+floating_modifier $mod
+focus_follows_mouse yes
+
+exec_always --no-startup-id ~/.config/picom/launch.sh
+exec_always --no-startup-id ~/.config/polybar/launch.sh
+exec_always --no-startup-id feh --no-fehbg --bg-fill ~/.local/state/a-786/current/wallpaper
+exec --no-startup-id dunst
+exec --no-startup-id xsettingsd
+exec --no-startup-id $bin/a-786-lock --prepare
+exec --no-startup-id xset s 300 30
+exec --no-startup-id xss-lock --transfer-sleep-lock -- $bin/a-786-lock
+exec --no-startup-id /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
+exec --no-startup-id nm-applet --indicator
+exec --no-startup-id blueman-applet
+exec --no-startup-id clipmenud
+
+## Super + Space :: Main menu
+bindsym $mod+space exec --no-startup-id $bin/a-786-menu
+## Super + Alt + Space :: Apps
+bindsym $mod+$alt+space exec --no-startup-id $bin/a-786-menu apps
+## Super + Escape :: System menu
+bindsym $mod+Escape exec --no-startup-id $bin/a-786-menu system
+bindsym XF86PowerOff exec --no-startup-id $bin/a-786-menu system
+## Super + K :: Keybindings
+bindsym $mod+k exec --no-startup-id $bin/a-786-keys
+## Super + Ctrl + T :: Themes
+bindsym $mod+Control+t exec --no-startup-id $bin/a-786-menu themes
+bindsym $mod+Control+Shift+space exec --no-startup-id $bin/a-786-menu themes
+## Super + Ctrl + Space :: Wallpapers
+bindsym $mod+Control+space exec --no-startup-id $bin/a-786-menu wallpapers
+bindsym $mod+Control+w exec --no-startup-id $bin/a-786-menu wallpapers
+## Super + Ctrl + N :: Next wallpaper
+bindsym $mod+Control+n exec --no-startup-id $bin/a-786-theme next-wallpaper
+## Super + Ctrl + C :: Capture menu
+bindsym $mod+Control+c exec --no-startup-id $bin/a-786-menu capture
+## Super + Ctrl + O :: Toggle menu
+bindsym $mod+Control+o exec --no-startup-id $bin/a-786-menu toggle
+## Super + Ctrl + V :: Clipboard history
+bindsym $mod+Control+v exec --no-startup-id env CM_LAUNCHER=rofi clipmenu -theme ~/.config/rofi/launcher.rasi
+## Super + Ctrl + A :: Audio
+bindsym $mod+Control+a exec --no-startup-id $bin/a-786-panel audio
+## Super + Ctrl + B :: Bluetooth
+bindsym $mod+Control+b exec --no-startup-id $bin/a-786-panel bluetooth
+## Super + Ctrl + D :: Displays
+bindsym $mod+Control+d exec --no-startup-id $bin/a-786-panel display
+## Super + Ctrl + L :: Lock
+bindsym $mod+Control+l exec --no-startup-id $bin/a-786-lock
+## Super + Shift + Space :: Show or hide the top bar
+bindsym $mod+Shift+space exec --no-startup-id polybar-msg cmd toggle
+## Super + Shift + Backspace :: Show or hide gaps
+bindsym $mod+Shift+BackSpace gaps inner current toggle 10
+## Super + , :: Dismiss notification
+bindsym $mod+comma exec --no-startup-id dunstctl close
+## Super + Shift + , :: Dismiss all notifications
+bindsym $mod+Shift+comma exec --no-startup-id dunstctl close-all
+## Super + Ctrl + , :: Do not disturb
+bindsym $mod+Control+comma exec --no-startup-id dunstctl set-paused toggle
+
+## Super + Return :: Terminal
+bindsym $mod+Return exec --no-startup-id alacritty
+## Super + Shift + Return :: Web browser
+bindsym $mod+Shift+Return exec --no-startup-id firefox
+bindsym $mod+Shift+b exec --no-startup-id firefox
+## Super + Shift + F :: Files
+bindsym $mod+Shift+f exec --no-startup-id thunar
+## Print :: Screenshot of a region
+bindsym --release Print exec --no-startup-id $bin/a-786-shot region
+## Shift + Print :: Screenshot of the screen
+bindsym Shift+Print exec --no-startup-id $bin/a-786-shot screen
+
+## Super + W :: Close window
+bindsym $mod+w kill
+bindsym $mod+q kill
+## Super + F :: Full screen
+bindsym $mod+f fullscreen toggle
+## Super + T :: Float or tile
+bindsym $mod+t floating toggle
+## Super + O :: Pop window out (float and pin)
+bindsym $mod+o floating toggle, sticky toggle
+## Super + J :: Change split direction
+bindsym $mod+j layout toggle split
+## Super + L :: Change layout (split, tabbed)
+bindsym $mod+l layout toggle split tabbed
+## Super + S :: Scratchpad
+bindsym $mod+s scratchpad show
+## Super + Alt + S :: Send window to scratchpad
+bindsym $mod+$alt+s move scratchpad
+## Super + Arrows :: Move focus
+bindsym $mod+Left focus left
+bindsym $mod+Down focus down
+bindsym $mod+Up focus up
+bindsym $mod+Right focus right
+## Super + Shift + Arrows :: Move window
+bindsym $mod+Shift+Left move left
+bindsym $mod+Shift+Down move down
+bindsym $mod+Shift+Up move up
+bindsym $mod+Shift+Right move right
+## Super + Minus / Equal :: Resize width
+bindsym $mod+minus resize shrink width 100 px or 5 ppt
+bindsym $mod+equal resize grow width 100 px or 5 ppt
+## Super + Shift + Minus / Equal :: Resize height
+bindsym $mod+Shift+minus resize shrink height 100 px or 5 ppt
+bindsym $mod+Shift+equal resize grow height 100 px or 5 ppt
+## Alt + Tab :: Next window
+bindsym $alt+Tab focus next
+bindsym $alt+Shift+Tab focus prev
+
+## Super + 1..0 :: Go to workspace
+bindsym $mod+1 workspace number 1
+bindsym $mod+2 workspace number 2
+bindsym $mod+3 workspace number 3
+bindsym $mod+4 workspace number 4
+bindsym $mod+5 workspace number 5
+bindsym $mod+6 workspace number 6
+bindsym $mod+7 workspace number 7
+bindsym $mod+8 workspace number 8
+bindsym $mod+9 workspace number 9
+bindsym $mod+0 workspace number 10
+## Super + Shift + 1..0 :: Move window to workspace and follow
+bindsym $mod+Shift+1 move container to workspace number 1; workspace number 1
+bindsym $mod+Shift+2 move container to workspace number 2; workspace number 2
+bindsym $mod+Shift+3 move container to workspace number 3; workspace number 3
+bindsym $mod+Shift+4 move container to workspace number 4; workspace number 4
+bindsym $mod+Shift+5 move container to workspace number 5; workspace number 5
+bindsym $mod+Shift+6 move container to workspace number 6; workspace number 6
+bindsym $mod+Shift+7 move container to workspace number 7; workspace number 7
+bindsym $mod+Shift+8 move container to workspace number 8; workspace number 8
+bindsym $mod+Shift+9 move container to workspace number 9; workspace number 9
+bindsym $mod+Shift+0 move container to workspace number 10; workspace number 10
+## Super + Tab :: Next workspace
+bindsym $mod+Tab workspace next_on_output
+bindsym $mod+Shift+Tab workspace prev_on_output
+bindsym $mod+Control+Tab workspace back_and_forth
+## Super + Shift + Alt + Arrows :: Move workspace to another monitor
+bindsym $mod+Shift+$alt+Left move workspace to output left
+bindsym $mod+Shift+$alt+Right move workspace to output right
+bindsym $mod+Shift+$alt+Up move workspace to output up
+bindsym $mod+Shift+$alt+Down move workspace to output down
+
+bindsym XF86AudioRaiseVolume exec --no-startup-id $bin/a-786-osd vol-up
+bindsym XF86AudioLowerVolume exec --no-startup-id $bin/a-786-osd vol-down
+bindsym XF86AudioMute exec --no-startup-id $bin/a-786-osd vol-mute
+bindsym XF86AudioMicMute exec --no-startup-id $bin/a-786-osd mic-mute
+bindsym XF86MonBrightnessUp exec --no-startup-id $bin/a-786-osd bright-up
+bindsym XF86MonBrightnessDown exec --no-startup-id $bin/a-786-osd bright-down
+bindsym XF86AudioPlay exec --no-startup-id playerctl play-pause
+bindsym XF86AudioNext exec --no-startup-id playerctl next
+bindsym XF86AudioPrev exec --no-startup-id playerctl previous
+
+for_window [class="^a-786-float$"] floating enable, resize set 900 600, move position center
+for_window [class="^a-786-popup$"] floating enable, border none, sticky enable
+for_window [class="^a-786-carousel$"] floating enable, border none, sticky enable
+for_window [class="(?i)blueman-manager|pavucontrol|arandr"] floating enable
+for_window [window_role="pop-up|dialog"] floating enable
+
+include ~/.config/i3/user.conf

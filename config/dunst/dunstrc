@@ -1,0 +1,18 @@
+# Colours come from dunstrc.d/50-a-786.conf
+[global]
+    follow = mouse
+    width = 360
+    height = (0, 160)
+    origin = top-right
+    offset = (10, 46)
+    notification_limit = 5
+    padding = 12
+    horizontal_padding = 14
+    frame_width = 2
+    gap_size = 8
+    corner_radius = 0
+    progress_bar = true
+    progress_bar_height = 8
+    font = JetBrainsMono Nerd Font 10
+    format = "<b>%s</b>\n%b"
+    show_indicators = no

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Shows every "## Shortcut :: Description" line from the i3 configs.
+cat "$HOME/.config/i3/config" "$HOME/.config/i3/user.conf" 2>/dev/null |
+    awk -F' :: ' '/^## / { sub(/^## /, "", $1); printf "%-30s %s\n", $1, $2 }' |
+    rofi -dmenu -i -p Keys -theme "$HOME/.config/rofi/launcher.rasi" >/dev/null
